@@ -4,12 +4,10 @@
 # http://creativecommons.org/publicdomain/zero/1.0/
 
 import difflib
-import json
 import os
 import re
 import sys
 import time
-import warnings
 
 from   contextlib               import contextmanager
 from   functools                import cached_property
@@ -23,7 +21,6 @@ import IPython
 import pexpect
 import pyte
 import pytest
-import requests
 
 import pyflyby
 from   pyflyby._file            import Filename
@@ -42,10 +39,8 @@ _TESTED_EVALUATION_SETTINGS = ['greedy=True', "evaluation='limited'"]
 _env_timeout = os.getenv("PYFLYBYTEST_DEFAULT_TIMEOUT", None)
 if _env_timeout is not None:  # pragma: no cover – USER CONFIG, rarely use
     DEFAULT_TIMEOUT = float(_env_timeout)
-    DEFAULT_TIMEOUT_REQUEST = DEFAULT_TIMEOUT
 else:
     DEFAULT_TIMEOUT = -1
-    DEFAULT_TIMEOUT_REQUEST = None
 
 
 # _wait_for_output() waits for output, then for a quiet period with no further
@@ -440,6 +435,7 @@ def test_selftest_render_tab_autoimport_chunking(split):
     assert _clean_ipython_output(out).rstrip(b"\n") == _TAB_AUTOIMPORT_EXPECTED
 
 
+
 def test_selftest_assert_match_1():
     expected = b"""
         hello
@@ -511,17 +507,6 @@ def _init_ipython_dir(ipython_dir: Union[Filename, str]):
           # Disable bracket highlighting, which prints escape codes that confuse the decoder.
           c.TerminalInteractiveShell.highlight_matching_brackets = False
           """))
-    writetext(ipython_dir/"jupyter_console_config.py",
-          dedent("""
-          c = get_config()
-          # Disable bracket highlighting, which prints escape codes that confuse the decoder.
-          c.ZMQTerminalInteractiveShell.display_completions = "readlinelike"
-          # Not supported in Jupyter console
-          # c.ZMQTerminalInteractiveShell.colors = 'NoColor'
-          # Prompt-toolkit 2.0 still prints some escape codes for the
-          # completion display even if there is only one completion.
-          c.ZMQTerminalInteractiveShell.highlight_matching_brackets = False
-          """))
 
 
 def _build_ipython_cmd(
@@ -533,35 +518,19 @@ def _build_ipython_cmd(
     python = sys.executable
     assert isinstance(ipython_dir, Filename)
     cmd = [python]
-    if prog == "ipython" and args and args[0] in ["console", "notebook"]:
-        prog = "jupyter"
     # Get the program from the python that is running.  `py` is now installed
     # as a console-script alongside the running python (it used to live in the
     # repo's bin/), so it is found the same way as ipython/jupyter/python.
     cmd += [os.path.join(os.path.dirname(sys.executable), prog)]
-    if isinstance(args, str):
-        args = [args]
-    if args and not args[0].startswith("-"):
-        app = args[0]
-    else:
-        app = "terminal"
     cmd += list(args)
-    if prog == "python":
-        return cmd
     cmd = ['env', 'IPYTHONDIR=%s' % (ipython_dir,), 'JUPYTER_CONFIG_DIR=%s' % (ipython_dir,), 'INPUTRC=none', 'PROMPT_TOOLKIT_NO_CPR=1'] + cmd
-    if app == "terminal" and prog != "py":
+    # For the `py` frontend we don't pass any of these; in particular instead
+    # of --InteractiveShell.autoindent we send a ^U at the beginning of each
+    # line to defeat the autoindent.
+    if prog != "py":
         cmd += ["--no-confirm-exit"]
         cmd += ["--no-banner"]
-    if app == "console" and prog != "py":
-        cmd += ["--no-confirm-exit"]
-    if app != "notebook" and prog != "py":
         cmd += ["--colors=NoColor"]
-    if prog == "py":
-        # For the `py` frontend we don't pass --InteractiveShell.autoindent;
-        # instead we send a ^U at the beginning of each line to defeat the
-        # autoindent.
-        pass
-    else:
         cmd += ["--InteractiveShell.autoindent=False"]
         # Turn off prompt_toolkit's grey "auto suggestion": no test exercises
         # it, it is drawn into the input line (so it shows up in the rendered
@@ -569,12 +538,7 @@ def _build_ipython_cmd(
         cmd += ["--TerminalInteractiveShell.autosuggestions_provider=None"]
     if autocall:
         cmd += ["--InteractiveShell.autocall=True"]
-    if frontend == 'readline':
-        raise ValueError("IPython >= 8 does not support the readline frontend")
-    elif frontend == 'prompt_toolkit':
-        pass
-    else:
-        raise ValueError("bad frontend=%r" % (frontend,))
+    assert frontend == "prompt_toolkit", frontend
     return cmd
 
 
@@ -707,8 +671,6 @@ def IPythonCtx(prog="ipython",
       IPython 5.4 and later support both readline and prompt_toolkit.
     """
     __tracebackhide__ = True
-    if hasattr(PYFLYBY_PATH, "write"):
-        PYFLYBY_PATH = PYFLYBY_PATH.name
     assert isinstance(PYFLYBY_PATH, Filename)
     PYFLYBY_PATH = str(PYFLYBY_PATH)
     cleanup_dirs = []
@@ -779,14 +741,13 @@ def IPythonCtx(prog="ipython",
             rmtree(d)
 
 
-def _interact_ipython(child, input, exitstr=b"exit()\n",
-                      sendeof=False, waiteof=True):
+def _interact_ipython(child, input):
     # Canonicalize input lines.
     input = dedent(input.decode('utf-8')).encode('utf-8')
     input = re.sub(br"^\n+", b"", input)
     input = re.sub(br"\n+$", b"", input)
     input += b"\n"
-    input += exitstr
+    input += b"exit()\n"
     lines = input.splitlines(False)
     prev_prompt_in_idx = None
     # Loop over lines.
@@ -832,12 +793,7 @@ def _interact_ipython(child, input, exitstr=b"exit()\n",
             line = right
         child.send(b"\n")
     # We're finished sending input commands.  Wait for process to complete.
-    if sendeof:
-        child.sendeof()
-    if waiteof:
-        child.expect(pexpect.EOF, timeout=DEFAULT_TIMEOUT)
-    else:
-        child.expect(_IPYTHON_PROMPTS, timeout=DEFAULT_TIMEOUT)
+    child.expect(pexpect.EOF, timeout=DEFAULT_TIMEOUT)
     # Get output.
     result = _render_pty_output(child._decoder.raw)
     result = _clean_ipython_output(result)
@@ -845,9 +801,12 @@ def _interact_ipython(child, input, exitstr=b"exit()\n",
 
 
 def _interpret_frontend_arg(frontend):
+    """
+    IPython >= 8 only has the prompt_toolkit frontend (readline is gone).
+    """
     if frontend is None:
         frontend = "prompt_toolkit"
-    if frontend not in ["readline", "prompt_toolkit"]:
+    if frontend != "prompt_toolkit":
         raise ValueError("bad frontend=%r" % (frontend,))
     return frontend
 
@@ -855,11 +814,7 @@ def _interpret_frontend_arg(frontend):
 def ipython(
     template: str,
     *,
-    args: Union[str, Sequence[str]] = (),
-    kernel: Optional[str] = None,
-    exitstr: bytes = b"exit()\n",
-    sendeof: bool = False,
-    waiteof: bool = True,
+    args: Sequence[str] = (),
     **kwargs: Any,
 ) -> None:
     """
@@ -870,91 +825,17 @@ def ipython(
     template = template.replace("... in ...", "... line ...")
     template = dedent(template).strip()
     input, expected = parse_template(template, clear_tab_completions=True)
-    if isinstance(args, str):
-        args = [args]
     args = list(args)
-    if args and not args[0].startswith("-"):
-        app = args[0]
-    else:
-        app = "terminal"
-    assert kernel is None
-    assert app != "console"
+    # Only the terminal app is supported; options only, no subcommand.
+    assert not args or args[0].startswith("-"), args
 
     print("Input:")
     print("".join("    %s\n"%line for line in input.splitlines()))
     with IPythonCtx(args=args, **kwargs) as child:
-        result = _interact_ipython(child, input, exitstr=exitstr,
-                                   sendeof=sendeof, waiteof=waiteof)
+        result = _interact_ipython(child, input)
     print("Output:")
     print("".join("    %s\n"%line for line in result.splitlines()))
     assert_match(result, expected)
-
-
-@contextmanager
-def IPythonNotebookCtx(**kwargs):  # pragma: no cover
-    """
-    Launch IPython Notebook.
-
-    Deprecated since pyflyby 1.12: the Jupyter console tests have been
-    removed.  The ``kernel_info`` attribute set below is only used by them.
-    """
-    __tracebackhide__ = True
-    warnings.warn(
-        "IPythonNotebookCtx is deprecated since pyflyby 1.12 "
-        "(Jupyter console tests were removed)",
-        DeprecationWarning,
-        stacklevel=2,
-    )
-    args = kwargs.pop("args", [])
-    args = args + ['notebook', '--no-browser', '--ip=127.0.0.1']
-    notebook_dir = kwargs.pop("notebook_dir", None)
-    cleanups = []
-    if not notebook_dir:
-        notebook_dir = mkdtemp(prefix="pyflyby_test_notebooks_", suffix=".tmp")
-        cleanups.append(lambda: rmtree(notebook_dir))
-    try:
-        args += ['--notebook-dir=%s' % notebook_dir]
-        with IPythonCtx(args=args, **kwargs) as child:
-            # Get the base URL from the notebook app.
-            child.expect(
-                r"\s*(http://[0-9.:]+)/[?]token=([0-9a-f]+)\n",
-                timeout=DEFAULT_TIMEOUT,
-            )
-            baseurl = child.match.group(1).decode("utf-8")
-            token = child.match.group(2)
-            params = dict(token=token)
-            response = requests.post(
-                baseurl + "/api/contents",
-                params=params,
-                timeout=DEFAULT_TIMEOUT_REQUEST,
-            )
-            assert response.status_code == 201
-            # Get the notebook path & name for the new notebook.
-            text = response.text
-            response_data = json.loads(text)
-            path = response_data['path']
-            name = response_data['name']
-            # Create a session & kernel for the new notebook.
-            request_data = json.dumps(dict(notebook=dict(path=path, name=name)))
-            response = requests.post(
-                baseurl + "/api/sessions",
-                data=request_data,
-                params=params,
-                timeout=DEFAULT_TIMEOUT_REQUEST,
-            )
-            assert response.status_code == 201
-            # Get the kernel_id for the new kernel.
-            text = response.text
-            response_data = json.loads(text)
-            kernel_id = response_data['kernel']['id']
-            # Construct the kernel info line: --existing kernel-123-abcd-...456.json
-            kernel_info = [b'--existing', b"kernel-%s.json" % kernel_id.encode('utf-8')]
-            # Yield control to caller.
-            child.kernel_info = kernel_info
-            yield child
-    finally:
-        for cleanup in cleanups:
-            cleanup()
 
 
 def _wait_for_output(child, timeout=None, quiet_timeout=None):
@@ -2840,12 +2721,6 @@ def test_error_during_enable_1():
         [PYFLYBY] Not reattempting to enable auto importer after earlier error
     """
     )
-
-
-# We could write to jupyter_console_config.py and set JUPYTER_CONFIG_DIR, but
-# it only supports highlight_matching_brackets, not
-# display_completions='readlinelike', so any test that uses tab completion
-# won't work.
 
 
 @pytest.mark.skipif(_SUPPORTS_TAB_AUTO_IMPORT, reason='Autoimport on Tab requires IPython 9.3+')
