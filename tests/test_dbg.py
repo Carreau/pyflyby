@@ -29,7 +29,7 @@ def test_override_and_reset_excepthook():
     saved = sys.excepthook
     saved_orig = dbg._ORIG_SYS_EXCEPTHOOK
     try:
-        def myhook(*a):
+        def myhook(*a):  # pragma: no cover (identity check only, never called)
             pass
         dbg._override_excepthook(myhook)
         assert sys.excepthook is myhook
@@ -110,13 +110,13 @@ def test_fdctx_redirects_and_restores(tmp_path):
 def test_stdioctx_rejects_low_fd():
     with pytest.raises(ValueError):
         with dbg._StdioCtx(tty=1):
-            pass
+            pass  # pragma: no cover (entering the context raises)
 
 
 def test_stdioctx_rejects_bad_type():
     with pytest.raises(TypeError):
         with dbg._StdioCtx(tty=1.5):
-            pass
+            pass  # pragma: no cover (entering the context raises)
 
 
 def test_stdioctx_reentrant_same_fd(monkeypatch):
@@ -689,13 +689,12 @@ def test_enable_sigterm_handler_invalid_option():
 # enable_faulthandler / signal-handler / exception-handler installers
 # ---------------------------------------------------------------------------
 
-def test_enable_faulthandler():
+def test_enable_faulthandler(monkeypatch):
     import faulthandler
-    was_enabled = faulthandler.is_enabled()
+    calls = []
+    monkeypatch.setattr(faulthandler, "enable", lambda: calls.append(True))
     dbg.enable_faulthandler()
-    assert faulthandler.is_enabled()
-    if not was_enabled:
-        faulthandler.disable()
+    assert calls == [True]
 
 
 def test_enable_signal_handler_debugger():
@@ -724,41 +723,35 @@ def test_enable_exception_handler_debugger():
 # add_debug_functions_to_builtins
 # ---------------------------------------------------------------------------
 
-def test_add_debug_functions_to_builtins_basic():
-    names = ['debugger', 'debug_on_exception', 'print_traceback']
-    saved = {n: getattr(builtins, n, None) for n in names}
-    try:
-        for n in names:
-            if hasattr(builtins, n):
-                delattr(builtins, n)
-        dbg.add_debug_functions_to_builtins(add_deprecated=False)
-        for n in names:
-            assert hasattr(builtins, n)
-        assert not hasattr(builtins, "waitpoint") or True  # not added here
-    finally:
-        for n, v in saved.items():
-            if v is None:
-                if hasattr(builtins, n):
-                    delattr(builtins, n)
-            else:
-                setattr(builtins, n, v)
+_DEBUG_BUILTINS = ['debugger', 'debug_on_exception', 'print_traceback']
+_DEPRECATED_DEBUG_BUILTINS = ['breakpoint', 'debug_exception',
+                              'debug_statement', 'waitpoint']
 
 
-def test_add_debug_functions_to_builtins_deprecated():
-    names = ['debugger', 'debug_on_exception', 'print_traceback',
-             'breakpoint', 'debug_exception', 'debug_statement', 'waitpoint']
-    saved = {n: getattr(builtins, n, None) for n in names}
-    try:
-        dbg.add_debug_functions_to_builtins(add_deprecated=True)
-        for n in names:
-            assert hasattr(builtins, n)
-    finally:
-        for n, v in saved.items():
-            if v is None:
-                if hasattr(builtins, n):
-                    delattr(builtins, n)
-            else:
-                setattr(builtins, n, v)
+def _remove_builtins(monkeypatch, names):
+    """
+    Remove ``names`` from builtins for the duration of the test; on teardown
+    restore the original values, or delete names that did not exist before.
+    """
+    for n in names:
+        monkeypatch.setattr(builtins, n, None, raising=False)
+        monkeypatch.delattr(builtins, n)
+
+
+def test_add_debug_functions_to_builtins_basic(monkeypatch):
+    _remove_builtins(monkeypatch, _DEBUG_BUILTINS + _DEPRECATED_DEBUG_BUILTINS)
+    dbg.add_debug_functions_to_builtins(add_deprecated=False)
+    for n in _DEBUG_BUILTINS:
+        assert hasattr(builtins, n)
+    for n in _DEPRECATED_DEBUG_BUILTINS:
+        assert not hasattr(builtins, n)
+
+
+def test_add_debug_functions_to_builtins_deprecated(monkeypatch):
+    _remove_builtins(monkeypatch, _DEBUG_BUILTINS + _DEPRECATED_DEBUG_BUILTINS)
+    dbg.add_debug_functions_to_builtins(add_deprecated=True)
+    for n in _DEBUG_BUILTINS + _DEPRECATED_DEBUG_BUILTINS:
+        assert hasattr(builtins, n)
 
 
 # ---------------------------------------------------------------------------
@@ -922,10 +915,7 @@ def test_remote_print_stack_int_fd(monkeypatch, tmp_path):
     try:
         dbg.remote_print_stack(os.getpid(), output=fd)
     finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        os.close(fd)
     # With a writable fd, remote_fn becomes /proc/<pid>/fd/<fd> and no temp
     # copy-back is needed.
     assert "filename" in captured
